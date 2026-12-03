@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>KnightBot admin</title>
+  <style>
+    :root { color-scheme: dark; font-family: system-ui, sans-serif; background: #101510; color: #eef4ed; }
+    body { margin: 0; padding: 24px; } main { max-width: 1000px; margin: auto; }
+    input, button { box-sizing: border-box; padding: 10px; border: 1px solid #53675a; border-radius: 7px; font: inherit; }
+    input { display: block; width: min(100%, 420px); margin: 8px 0; background: #0e160f; color: inherit; }
+    button { cursor: pointer; background: #39a85c; border: 0; color: #07140b; font-weight: 700; }
+    .disconnect { background: #a64646; color: white; }
+    .deactivate { background: #713a3a; color: white; margin-left: 6px; }
+    .offline { background: #3970a8; color: white; margin-left: 6px; }
+    table { width: 100%; margin-top: 20px; border-collapse: collapse; }
+    th, td { padding: 10px; border-bottom: 1px solid #34463a; text-align: left; }
+    #notice { min-height: 1.5em; white-space: pre-wrap; }
+    #dashboard { display: none; }
+    @media (max-width: 650px) { table { font-size: .82rem; } th, td { padding: 7px 4px; } }
+  </style>
+</head>
+<body>
+  <main>
+    <section id="login">
+      <h1>Admin sign in</h1>
+      <p>Admin accounts are managed in the database. Users sign in from the main page.</p>
+      <input id="phone" type="tel" autocomplete="username" placeholder="Admin phone number">
+      <input id="password" type="password" autocomplete="current-password" placeholder="Admin password">
+      <button id="login-button">Sign in</button>
+    </section>
+    <section id="dashboard">
+      <h1>Phone accounts and WhatsApp sessions</h1>
+      <p>Verify offline payments against the receipt before recording them. Deactivation revokes access and disconnects WhatsApp.</p>
+      <button id="logout">Log out</button>
+      <button id="load">Refresh accounts</button>
+      <table>
+        <thead><tr><th>Phone</th><th>Status</th><th>Expires</th><th>Trial</th><th>Verified</th><th>Wallet</th><th>Actions</th></tr></thead>
+        <tbody id="rows"></tbody>
+      </table>
+    </section>
+    <p id="notice" role="status" aria-live="polite"></p>
+  </main>
+  <script>
+    const apiBase = window.KNIGHTBOT_BACKEND_URL || '';
+    const tokenKey = 'knightbot-admin-session';
+    const notice = document.getElementById('notice');
+    const rows = document.getElementById('rows');
+    const token = () => sessionStorage.getItem(tokenKey) || '';
+
+    async function readApiResponse(response) {
+      const text = await response.text();
+      try { return text ? JSON.parse(text) : {}; }
+      catch {
+        const contentType = response.headers.get('content-type') || 'unknown content type';
+        const detail = text.trim().replace(/\s+/g, ' ').slice(0, 240);
+        const route = response.headers.get('x-knightbot-proxy') === 'active' ? 'proxy ran; inspect KataBump response' : 'Vercel proxy function was not invoked';
+        throw new Error(`Unexpected API response: HTTP ${response.status} (${contentType}; ${route})${detail ? ` — ${detail}` : ''}. Check /api/health and KATABUMP_API_URL.`);
+      }
+    }
+
+    async function api(url, options = {}) {
+      const headers = { Authorization: `Bearer ${token()}`, ...(options.body ? { 'Content-Type': 'application/json' } : {}), ...options.headers };
+      const response = await fetch(`${apiBase}${url}`, { ...options, headers });
+      const data = await readApiResponse(response);
+      if (!response.ok) throw new Error(data.error || 'Request failed.');
+      return data;
+    }
+
+    async function load() {
+      notice.textContent = 'Loading accounts…';
+      try {
+        const data = await api('/api/admin/sessions');
+        rows.replaceChildren();
+        for (const account of data.accounts) {
+          const row = document.createElement('tr');
+          const values = [account.phone, `${account.connectionStatus} / ${account.access}`, account.expiresAt ? new Date(account.expiresAt).toLocaleString() : '—', account.trialUsed ? 'Yes' : 'No', account.verified ? 'Yes' : 'No', `KES ${(Number(account.walletBalance || 0) / 100).toFixed(2)}`];
+          for (const value of values) {
+            const cell = document.createElement('td');
+            cell.textContent = value;
+            row.append(cell);
+          }
+          const actions = document.createElement('td');
+          const disconnect = document.createElement('button');
+          disconnect.textContent = 'Disconnect';
+          disconnect.className = 'disconnect';
+          disconnect.addEventListener('click', async () => {
+            try { await api('/api/admin/disconnect', { method: 'POST', body: JSON.stringify({ phone: account.phone }) }); await load(); }
+            catch (error) { notice.textContent = error.message; }
+          });
+          const deactivate = document.createElement('button');
+          deactivate.textContent = 'Deactivate';
+          deactivate.className = 'deactivate';
+          deactivate.addEventListener('click', async () => {
+            if (!confirm(`Revoke access and disconnect ${account.phone}?`)) return;
+            try { await api('/api/admin/deactivate', { method: 'POST', body: JSON.stringify({ phone: account.phone }) }); await load(); }
+            catch (error) { notice.textContent = error.message; }
+          });
+          const payment = document.createElement('button');
+          payment.textContent = 'Verify offline payment';
+          payment.className = 'offline';
+          payment.addEventListener('click', async () => {
+            const receipt = prompt(`Enter the verified receipt for ${account.phone}:`);
+            if (!receipt?.trim()) return;
+            try {
+              await api('/api/admin/offline-payment', { method: 'POST', body: JSON.stringify({ phone: account.phone, receipt: receipt.trim() }) });
+              await load();
+              notice.textContent = `Payment verified for ${account.phone}.`;
+            } catch (error) { notice.textContent = error.message; }
+          });
+          actions.append(disconnect, deactivate, payment);
+          row.append(actions);
+          rows.append(row);
+        }
+        notice.textContent = `${data.accounts.length} account(s).`;
+      } catch (error) { notice.textContent = error.message; }
+    }
+
+    async function showDashboard() {
+      document.getElementById('login').style.display = 'none';
+      document.getElementById('dashboard').style.display = 'block';
+      await load();
+    }
+
+    document.getElementById('login-button').addEventListener('click', async () => {
+      const button = document.getElementById('login-button');
+      button.disabled = true;
+      notice.textContent = 'Signing in…';
+      try {
+        const response = await fetch(`${apiBase}/api/admin/login`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ phone: document.getElementById('phone').value, password: document.getElementById('password').value })
+        });
+        const data = await readApiResponse(response);
+        if (!response.ok) throw new Error(data.error || 'Admin sign in failed.');
+        sessionStorage.setItem(tokenKey, data.token);
+        await showDashboard();
+      } catch (error) { notice.textContent = error.message; }
+      finally { button.disabled = false; }
+    });
+    document.getElementById('load').addEventListener('click', load);
+    document.getElementById('logout').addEventListener('click', async () => {
+      try { await api('/api/auth/logout', { method: 'POST', body: '{}' }); } catch {}
+      sessionStorage.removeItem(tokenKey);
+      location.reload();
+    });
+    if (token()) showDashboard().catch(() => sessionStorage.removeItem(tokenKey));
+  </script>
+</body>
+</html>

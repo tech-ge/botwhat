@@ -1,0 +1,15 @@
+{
+  "outputDirectory": "dist",
+  "functions": {
+    "api/[...path].js": {
+      "maxDuration": 60
+    },
+    "api/index.js": {
+      "maxDuration": 60
+    }
+  },
+  "rewrites": [
+    { "source": "/api/:path*", "destination": "/api/index?__proxy_path=:path*" },
+    { "source": "/admin", "destination": "/admin.html" }
+  ]
+}

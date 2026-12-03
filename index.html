@@ -1,0 +1,274 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>KnightBot account</title>
+  <style>
+    :root { color-scheme: dark; font-family: system-ui, sans-serif; background: #101510; color: #eef4ed; }
+    body { margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 20px; }
+    main { width: min(100%, 520px); box-sizing: border-box; padding: 28px; border: 1px solid #34463a; border-radius: 18px; background: #18221b; }
+    h1, h2 { margin-top: 0; } p { color: #c2cec4; line-height: 1.5; }
+    label { display: block; margin: 16px 0 7px; }
+    input, button { box-sizing: border-box; width: 100%; padding: 12px; border: 1px solid #53675a; border-radius: 8px; font: inherit; }
+    input { background: #0e160f; color: inherit; }
+    button { margin-top: 10px; cursor: pointer; border: 0; background: #39a85c; color: #07140b; font-weight: 700; }
+    button.secondary { background: #344a39; color: #f0fff2; }
+    button:disabled { opacity: .55; cursor: wait; }
+    small { color: #aab7ac; } a { color: #8df0a4; }
+    #notice { min-height: 2.8em; white-space: pre-wrap; overflow-wrap: anywhere; }
+    #dashboard, #pairing { display: none; }
+    .card { margin: 14px 0; padding: 15px; border-radius: 10px; background: #0d160f; }
+    .code { color: #8df0a4; font-weight: 700; letter-spacing: .08em; }
+    #pairing { padding: 16px; text-align: center; }
+    #pairing-qr { width: 180px; height: 180px; max-width: 100%; object-fit: contain; margin: 12px auto; padding: 6px; background: white; border-radius: 8px; }
+    .row { display: flex; justify-content: space-between; gap: 14px; }
+    .row > * { min-width: 0; overflow-wrap: anywhere; }
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+  <main>
+    <section id="login-panel">
+      <h1>KnightBot account</h1>
+      <p>Log in with your phone number and password. If this is your first visit, an account is created automatically. A new number that has never connected can use the bot for one day after linking WhatsApp.</p>
+      <label for="phone">Phone number</label>
+      <input id="phone" type="tel" inputmode="tel" autocomplete="tel" placeholder="0712345678 or +254712345678">
+      <label for="password">Password</label>
+      <input id="password" type="password" autocomplete="current-password" minlength="8" maxlength="128" placeholder="At least 8 characters">
+      <label for="referral">Registration / referral code <small>(optional)</small></label>
+      <input id="referral" inputmode="numeric" maxlength="5" autocomplete="off" placeholder="5-digit code">
+      <small>A valid code links your account to the person who referred you. Your referrer receives KES 3 after your first month is paid and verified.</small>
+      <button id="login-button">Continue or create account</button>
+    </section>
+
+    <section id="dashboard">
+      <div class="row"><h1>Your account</h1><button id="logout-button" class="secondary" style="width:auto;height:max-content">Log out</button></div>
+      <p id="account-status"></p>
+      <div class="card">
+        <div class="row"><strong>Phone</strong><span id="account-phone"></span></div>
+        <div class="row"><strong>Verification</strong><span id="verified"></span></div>
+        <div class="row"><strong>Wallet</strong><span id="wallet"></span></div>
+      </div>
+      <div class="card">
+        <strong>Your referral code: <span id="referral-code" class="code"></span></strong>
+        <p>Share this link. When a new person uses it and pays for their first month, KES 3 is added to your wallet after Paystack verifies the payment.</p>
+        <input id="referral-link" readonly aria-label="Referral link">
+        <button id="copy-link" class="secondary">Copy referral link</button>
+      </div>
+      <button id="connect-button">Connect WhatsApp</button>
+      <button id="disable-button" class="secondary hidden">Disconnect WhatsApp</button>
+      <label for="email">Email for Paystack receipt</label>
+      <input id="email" type="email" autocomplete="email" placeholder="you@example.com">
+      <button id="pay-button" class="secondary">Pay KES 40 for 30 days</button>
+      <div id="pairing">
+        <strong>Scan this QR code with the WhatsApp account for this number</strong>
+        <img id="pairing-qr" alt="WhatsApp pairing QR code" hidden>
+        <span id="pairing-code" class="code" hidden></span>
+        <p><small>WhatsApp → Linked devices → Link a device. QR codes expire quickly. Refresh to make a new one.</small></p>
+      </div>
+    </section>
+    <p id="notice" role="status" aria-live="polite"></p>
+    <small><a href="/admin">Admin sign in</a></small>
+  </main>
+  <script>
+    const apiBase = window.KNIGHTBOT_BACKEND_URL || '';
+    const $ = (id) => document.getElementById(id);
+    const loginPanel = $('login-panel');
+    const dashboard = $('dashboard');
+    const notice = $('notice');
+    const pairing = $('pairing');
+    const tokenKey = 'knightbot-user-session';
+    const phoneInput = $('phone');
+    const referralInput = $('referral');
+    referralInput.value = new URLSearchParams(location.search).get('ref') || '';
+
+    function token() { return sessionStorage.getItem(tokenKey) || ''; }
+    async function readApiResponse(response) {
+      const text = await response.text();
+      try { return text ? JSON.parse(text) : {}; }
+      catch {
+        const contentType = response.headers.get('content-type') || 'unknown content type';
+        const detail = text.trim().replace(/\s+/g, ' ').slice(0, 240);
+        const route = response.headers.get('x-knightbot-proxy') === 'active' ? 'proxy ran; inspect KataBump response' : 'Vercel proxy function was not invoked';
+        throw new Error(`Unexpected API response: HTTP ${response.status} (${contentType}; ${route})${detail ? ` — ${detail}` : ''}. Check /api/health and KATABUMP_API_URL.`);
+      }
+    }
+    async function api(path, options = {}) {
+      const headers = { ...(options.body ? { 'Content-Type': 'application/json' } : {}), ...options.headers };
+      if (token()) headers.Authorization = `Bearer ${token()}`;
+      const response = await fetch(`${apiBase}${path}`, { ...options, headers });
+      const data = await readApiResponse(response);
+      if (!response.ok) throw new Error(data.error || 'Request could not be completed.');
+      return data;
+    }
+
+    function showPairing(account) {
+      const image = $('pairing-qr');
+      const code = $('pairing-code');
+      if (account.pairingQr) {
+        image.src = account.pairingQr;
+        image.hidden = false;
+        code.hidden = true;
+        pairing.style.display = 'block';
+        return true;
+      }
+      if (account.pairingCode) {
+        code.textContent = account.pairingCode;
+        code.hidden = false;
+        image.hidden = true;
+        pairing.style.display = 'block';
+        return true;
+      }
+      return false;
+    }
+
+    function displayAccount(account) {
+      $('account-phone').textContent = account.phone;
+      $('verified').textContent = account.verified ? 'Verified' : 'Not yet verified';
+      $('wallet').textContent = `KES ${(Number(account.walletBalance || 0) / 100).toFixed(2)}`;
+      $('referral-code').textContent = account.referralCode || '—';
+      $('referral-link').value = account.referralCode
+        ? `${location.origin}/?ref=${encodeURIComponent(account.referralCode)}` : '';
+      if (account.access === 'active') {
+        $('account-status').textContent = `Access active until ${new Date(account.expiresAt).toLocaleString()}. WhatsApp: ${account.connectionStatus}.`;
+      } else if (account.trialAvailable) {
+        $('account-status').textContent = 'One-day trial available. It begins after this WhatsApp number connects successfully.';
+      } else {
+        $('account-status').textContent = 'Access is inactive. Pay KES 40 for 30 days to reconnect.';
+      }
+      const canConnect = account.access === 'active' || account.trialAvailable;
+      $('connect-button').disabled = !canConnect;
+      $('connect-button').textContent = account.connected
+        ? 'Refresh WhatsApp QR / pairing code'
+        : 'Connect WhatsApp';
+      $('disable-button').classList.toggle('hidden', !account.connected || account.connectionStatus !== 'connected');
+      $('pay-button').disabled = !account.paymentConfigured;
+      if (account.connectionStatus === 'connected') pairing.style.display = 'none';
+    }
+
+    async function loadAccount() {
+      const account = await api('/api/me');
+      displayAccount(account);
+      loginPanel.classList.add('hidden');
+      dashboard.style.display = 'block';
+      return account;
+    }
+
+    $('login-button').addEventListener('click', async () => {
+      $('login-button').disabled = true;
+      notice.textContent = 'Logging in or creating your account…';
+      try {
+        const result = await api('/api/auth/login', {
+          method: 'POST',
+          body: JSON.stringify({ phone: phoneInput.value, password: $('password').value, referralCode: referralInput.value.trim() })
+        });
+        sessionStorage.setItem(tokenKey, result.token);
+        loginPanel.classList.add('hidden');
+        dashboard.style.display = 'block';
+        await loadAccount();
+        notice.textContent = result.created ? 'Account created. Your referral code is ready to share.' : 'Welcome back.';
+      } catch (error) {
+        notice.textContent = error.message;
+      } finally {
+        $('login-button').disabled = false;
+      }
+    });
+
+    $('connect-button').addEventListener('click', async () => {
+      const refresh = $('connect-button').textContent.startsWith('Refresh');
+      if (refresh && !window.confirm('Refreshing will unlink the current WhatsApp session and create a new pairing QR. Continue?')) return;
+      $('connect-button').disabled = true;
+      pairing.style.display = 'none';
+      notice.textContent = refresh ? 'Refreshing WhatsApp pairing…' : 'Preparing WhatsApp pairing…';
+      try {
+        const result = await api('/api/connect', { method: 'POST', body: JSON.stringify({ refresh }) });
+        displayAccount(result);
+        if (showPairing(result)) {
+          notice.textContent = 'Scan the QR with the WhatsApp account for your number.';
+          return;
+        }
+        notice.textContent = `WhatsApp status: ${result.status || result.connectionStatus}. Waiting for a QR…`;
+        const expectedPhone = result.phone;
+        let attempts = 0;
+        const poll = async () => {
+          if (attempts++ >= 30 || token() === '') return;
+          try {
+            const status = await api('/api/status');
+            displayAccount(status);
+            if (showPairing(status)) {
+              notice.textContent = 'Scan the QR with the WhatsApp account for your number.';
+              return;
+            }
+            if (status.connectionStatus === 'connected') {
+              notice.textContent = 'WhatsApp connected successfully.';
+              return;
+            }
+            if (status.phone === expectedPhone) window.setTimeout(poll, 1200);
+          } catch (error) { notice.textContent = error.message; }
+        };
+        window.setTimeout(poll, 1000);
+      } catch (error) {
+        notice.textContent = error.message;
+      } finally {
+        $('connect-button').disabled = false;
+      }
+    });
+
+    $('disable-button').addEventListener('click', async () => {
+      if (!window.confirm('Disconnect this WhatsApp device? Your remaining paid access will stay active.')) return;
+      try {
+        await api('/api/disable', { method: 'POST', body: JSON.stringify({}) });
+        pairing.style.display = 'none';
+        displayAccount(await api('/api/me'));
+        notice.textContent = 'WhatsApp disconnected. You can connect again while access is active.';
+      } catch (error) { notice.textContent = error.message; }
+    });
+
+    $('copy-link').addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText($('referral-link').value);
+        notice.textContent = 'Referral link copied.';
+      } catch { notice.textContent = 'Copy the referral link from the field above.'; }
+    });
+
+    $('pay-button').addEventListener('click', async () => {
+      const email = $('email').value.trim();
+      if (!email) { notice.textContent = 'Enter an email for your Paystack receipt.'; $('email').focus(); return; }
+      $('pay-button').disabled = true;
+      notice.textContent = 'Preparing secure Paystack checkout…';
+      try {
+        const result = await api('/api/pay', { method: 'POST', body: JSON.stringify({ email }) });
+        sessionStorage.setItem('knightbot-pending-payment', result.reference);
+        location.assign(result.authorizationUrl);
+      } catch (error) { notice.textContent = error.message; $('pay-button').disabled = false; }
+    });
+
+    async function checkPayment() {
+      const reference = sessionStorage.getItem('knightbot-pending-payment');
+      if (!reference) return;
+      try {
+        const result = await api(`/api/payment/status?reference=${encodeURIComponent(reference)}`);
+        displayAccount(result.account);
+        if (result.status === 'paid') {
+          sessionStorage.removeItem('knightbot-pending-payment');
+          notice.textContent = 'Payment verified. Your 30-day access is active.';
+        } else if (result.status === 'failed') {
+          sessionStorage.removeItem('knightbot-pending-payment');
+          notice.textContent = 'Payment was not completed. You can try again.';
+        } else window.setTimeout(checkPayment, 4000);
+      } catch (error) { notice.textContent = error.message; }
+    }
+
+    $('logout-button').addEventListener('click', async () => {
+      try { await api('/api/auth/logout', { method: 'POST', body: '{}' }); } catch {}
+      sessionStorage.removeItem(tokenKey);
+      location.reload();
+    });
+
+    if (token()) {
+      loadAccount().then(checkPayment).catch(() => { sessionStorage.removeItem(tokenKey); });
+    }
+  </script>
+</body>
+</html>
